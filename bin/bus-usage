@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""bus-usage — puente de uso/cuota de cada proveedor.
+
+  bus-usage show [--json]                  # uso actual de todos los proveedores
+  bus-usage guard [--threshold 90] [--every 300]
+      Vigila el uso. Al cruzar el umbral: envia 'wrapup' a los workers de ese proveedor
+      (para que guarden avance y cierren limpio), avisa al orquestador y lo imprime
+      (una linea por evento, pensado para la herramienta Monitor). >=99% => marca 'exhausted'
+      y los workers rechazan tareas nuevas de ese proveedor.
+"""
+import argparse, json, os, sys, time, urllib.request, datetime
+import importlib.machinery, importlib.util
+
+_here = os.path.dirname(os.path.abspath(__file__))
+_l = importlib.machinery.SourceFileLoader("buslib", os.path.join(_here, "bus"))
+_s = importlib.util.spec_from_loader("buslib", _l); bus = importlib.util.module_from_spec(_s); _l.exec_module(bus)
+ROOT = bus.ROOT
+
+
+def _get(url, headers):
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read())
+
+
+def _env(path):
+    env = {}
+    p = os.path.join(ROOT, path)
+    if os.path.exists(p):
+        for line in open(p):
+            if "=" in line and not line.strip().startswith("#"):
+                k, v = line.strip().split("=", 1); env[k.strip()] = v.strip().strip('"').strip("'")
+    return env
+
+
+def _ms(ts):
+    return datetime.datetime.fromtimestamp(ts / 1000).astimezone().isoformat(timespec="minutes")
+
+
+def usage_zai(p):
+    key = _env(p["key_file"]).get(p["key_var"])
+    if not key:
+        return {"error": f"falta {p['key_file']} (bus secret)"}
+    j = _get(p["usage_url"], {"Authorization": key})
+    if not j.get("success") or "data" not in j:
+        return {"error": f"Z.ai respondió: {j.get('msg') or j}"[:200]}
+    units = {3: "h", 5: "d", 6: "sem"}
+    wins = [{"window": f"{l.get('number')}{units.get(l.get('unit'), 'u%s' % l.get('unit'))}",
+             "percent": float(l.get("percentage", 0)), "resets_at": _ms(l["nextResetTime"]) if l.get("nextResetTime") else None}
+            for l in j["data"]["limits"]]
+    return {"windows": wins, "plan": j["data"].get("level")}
+
+
+def usage_claude(p):
+    prof = os.path.expanduser(p.get("profile") or "~/.claude")
+    cred = os.path.join(prof, ".credentials.json")
+    if not os.path.exists(cred):
+        return {"error": f"sin login en {prof}"}
+    tok = json.load(open(cred)).get("claudeAiOauth", {}).get("accessToken")
+    j = _get("https://api.anthropic.com/api/oauth/usage",
+             {"Authorization": f"Bearer {tok}", "anthropic-beta": "oauth-2025-04-20"})
+    wins = []
+    for l in j.get("limits") or []:
+        if l.get("is_active", True):
+            wins.append({"window": l["kind"], "percent": float(l.get("percent") or 0), "resets_at": l.get("resets_at")})
+    if not wins:
+        for k in ("five_hour", "seven_day"):
+            if j.get(k):
+                wins.append({"window": k, "percent": float(j[k].get("utilization") or 0), "resets_at": j[k].get("resets_at")})
+    return {"windows": wins}
+
+
+def usage_deepseek(p):
+    key = _env(p["key_file"]).get(p["key_var"])
+    if not key:
+        return {"error": f"falta {p['key_file']}"}
+    j = _get(p["usage_url"], {"Authorization": f"Bearer {key}"})
+    bal = sum(float(b.get("total_balance", 0)) for b in j.get("balance_infos", []))
+    low = bal < float(p.get("min_balance", 1))
+    return {"windows": [{"window": "saldo", "percent": 100.0 if low else 0.0, "balance": bal}]}
+
+
+ADAPTERS = {"zai": usage_zai, "claude-oauth": usage_claude, "deepseek": usage_deepseek}
+
+
+def collect():
+    provs = json.load(open(os.path.join(ROOT, "providers.json")))
+    out, cache = {}, {}
+    for name, p in provs.items():
+        if name.startswith("_"):
+            continue
+        kind = p.get("usage", "none")
+        if kind not in ADAPTERS:
+            flag = _flag(name)
+            out[name] = {"windows": [], "note": "sin API de uso: detección reactiva" +
+                         (f" | marcado {flag['status']}" if flag.get("status") else "")}
+            continue
+        ck = (kind, p.get("key_file"), p.get("profile"))
+        try:
+            if ck not in cache:
+                cache[ck] = ADAPTERS[kind](p)
+            out[name] = cache[ck]
+        except Exception as e:
+            out[name] = {"error": str(e)[:200]}
+    return out
+
+
+def _flag(name):
+    try:
+        return json.load(open(os.path.join(ROOT, "usage", f"{name}.json")))
+    except Exception:
+        return {}
+
+
+def _setflag(name, status, detail):
+    d = bus._mk(os.path.join(ROOT, "usage"))
+    json.dump({"status": status, "detail": detail, "ts": bus.now_iso()}, open(os.path.join(d, f"{name}.json"), "w"))
+
+
+def maxpct(u):
+    return max([w["percent"] for w in u.get("windows", [])] or [0])
+
+
+def cmd_show(a):
+    data = collect()
+    if a.json:
+        print(json.dumps(data, ensure_ascii=False, indent=1)); return
+    for name, u in data.items():
+        if "error" in u:
+            print(f"{name:11} ERROR {u['error']}"); continue
+        if not u.get("windows"):
+            print(f"{name:11} {u.get('note','')}"); continue
+        parts = [(f"saldo=US${w['balance']:.2f}" + (" (BAJO)" if w['percent'] >= 100 else "")) if 'balance' in w else
+                 f"{w['window']}={w['percent']:.0f}%" + (f" (reinicia {w['resets_at'][:16]})" if w.get('resets_at') else "")
+                 for w in u["windows"]]
+        print(f"{name:11} " + " | ".join(parts))
+
+
+def live_workers(provider):
+    res = []
+    if not os.path.isdir(bus.WORKERS):
+        return res
+    for n in os.listdir(bus.WORKERS):
+        try:
+            s = json.load(open(os.path.join(bus.WORKERS, n, "state.json")))
+        except Exception:
+            continue
+        if s.get("backend") == provider and bus._alive(s.get("pid")):
+            res.append((n, s.get("thread") or s.get("last_thread")))
+    return res
+
+
+def cmd_guard(a):
+    orch = os.environ.get("BUS_ORCH", "orchestrator")
+    print(f"[usage] guard activo: umbral {a.threshold}% cada {a.every}s", flush=True)
+    while True:
+        data = collect()
+        for name, u in data.items():
+            if "error" in u or not u.get("windows"):
+                continue
+            pct, flag = maxpct(u), _flag(name)
+            if pct >= 99 and flag.get("status") != "exhausted":
+                _setflag(name, "exhausted", f"{pct:.0f}%")
+            elif pct >= a.threshold and flag.get("status") not in ("near-limit", "exhausted"):
+                _setflag(name, "near-limit", f"{pct:.0f}%")
+            elif pct < a.threshold and flag.get("status"):
+                _setflag(name, "", "");  # se reinicio la ventana
+                print(f"[usage] {name} volvió a {pct:.0f}% (bajo umbral)", flush=True)
+                continue
+            else:
+                continue
+            ws = live_workers(name)
+            for w, th in ws:
+                bus.send(w, f"Uso de {name} en {pct:.0f}%. Cierra limpio.", "usage-guard", "wrapup", thread=th)
+            msg = (f"[usage] {name} en {pct:.0f}% (umbral {a.threshold}%). wrapup enviado a: {', '.join(w for w, _ in ws) or 'ninguno'}."
+                   + (" ATENCIÓN orquestador: es tu propia cuota — guarda estado y delega lo restante." if name == "claude" else ""))
+            print(msg, flush=True)
+            bus.send(orch, msg, "usage-guard", "status")
+        if a.once:
+            return
+        time.sleep(a.every)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    s = sp.add_parser("show"); s.add_argument("--json", action="store_true"); s.set_defaults(f=cmd_show)
+    s = sp.add_parser("guard"); s.add_argument("--threshold", type=float, default=90)
+    s.add_argument("--every", type=int, default=300); s.add_argument("--once", action="store_true"); s.set_defaults(f=cmd_guard)
+    a = ap.parse_args(); a.f(a)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,87 @@
+{
+  "_doc": "Registro de proveedores. kind: claude-compat (cualquier API compatible con Anthropic, corre Claude Code con ese modelo), claude-account (una cuenta Claude logueada en un CLAUDE_CONFIG_DIR), agy (Antigravity/Gemini), opencode (opencode run). usage: zai | claude-oauth | deepseek | none. Para agregar una IA nueva copia una entrada, pon su base_url y crea secrets/<x>.env con la variable de la key. grok: Grok CLI (grok -p).",
+  "glm": {
+    "kind": "claude-compat",
+    "base_url": "https://api.z.ai/api/anthropic",
+    "key_file": "secrets/zai.env",
+    "key_var": "ZAI_API_KEY",
+    "model": "glm-5.4",
+    "small_model": "glm-5.3-flash",
+    "usage": "zai",
+    "usage_url": "https://api.z.ai/api/monitor/usage/quota/limit",
+    "tier": "medio-alto: código, refactors, investigación de repo (plan GLM Coding de Z.ai)"
+  },
+  "glm-flash": {
+    "kind": "claude-compat",
+    "base_url": "https://api.z.ai/api/anthropic",
+    "key_file": "secrets/zai.env",
+    "key_var": "ZAI_API_KEY",
+    "model": "glm-5.3-flash",
+    "small_model": "glm-5.3-flash",
+    "usage": "zai",
+    "usage_url": "https://api.z.ai/api/monitor/usage/quota/limit",
+    "tier": "bajo: búsquedas, resúmenes, tareas mecánicas"
+  },
+  "deepseek": {
+    "kind": "claude-compat",
+    "base_url": "https://api.deepseek.com/anthropic",
+    "key_file": "secrets/deepseek.env",
+    "key_var": "DEEPSEEK_API_KEY",
+    "model": "deepseek-v4-pro",
+    "small_model": "deepseek-flash",
+    "usage": "deepseek",
+    "usage_url": "https://api.deepseek.com/user/balance",
+    "min_balance": 1.0,
+    "tier": "medio-alto: código y razonamiento (saldo prepago)"
+  },
+  "gemini": {
+    "kind": "agy",
+    "model": "gemini-3.8-flash-medium",
+    "usage": "none",
+    "tier": "medio: búsquedas web, lectura de docs, tareas rápidas"
+  },
+  "gemini-pro": {
+    "kind": "agy",
+    "model": "gemini-4-hydrogen-high",
+    "usage": "none",
+    "tier": "alto: razonamiento difícil sin gastar Claude"
+  },
+  "claude": {
+    "kind": "claude-account",
+    "profile": "~/.claude",
+    "model": "sonnet",
+    "usage": "claude-oauth",
+    "tier": "cuenta principal: solo si es imprescindible (comparte cupo con el orquestador)"
+  },
+  "claude-alt": {
+    "kind": "claude-account",
+    "profile": "~/agent-bus/profiles/claude-alt",
+    "model": "sonnet",
+    "usage": "claude-oauth",
+    "tier": "segunda cuenta Claude aislada (login: CLAUDE_CONFIG_DIR=~/agent-bus/profiles/claude-alt claude, luego /login)"
+  },
+  "opencode": {
+    "kind": "opencode",
+    "model": "opencode/deepseek-v4.1-flash-free",
+    "usage": "none",
+    "tier": "gratis: tareas triviales / segunda opinión"
+  },
+  "grok": {
+    "kind": "grok",
+    "model": null,
+    "usage": "none",
+    "tier": "alternativa (requiere 'grok login --device-code' y saldo en Grok Build)"
+  },
+  "deepseek-flash": {
+    "kind": "claude-compat",
+    "base_url": "https://api.deepseek.com/anthropic",
+    "key_file": "secrets/deepseek.env",
+    "key_var": "DEEPSEEK_API_KEY",
+    "model": "deepseek-flash",
+    "small_model": "deepseek-flash",
+    "usage": "deepseek",
+    "usage_url": "https://api.deepseek.com/user/balance",
+    "min_balance": 1.0,
+    "tier": "bajo: tareas rápidas y baratas (saldo prepago)"
+  }
+}

@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""bus-worker — daemon que escucha el buzon de un worker (como un webhook) y ejecuta cada
+mensaje con el proveedor configurado, continuando la sesion del mismo hilo.
+
+Arranque normal: bus spawn --name glm-1 --backend glm --cwd ~/proyecto
+"""
+import argparse, json, os, re, subprocess, sys, time, uuid, signal
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import importlib.machinery, importlib.util
+_l = importlib.machinery.SourceFileLoader("buslib", os.path.join(os.path.dirname(os.path.abspath(__file__)), "bus"))
+_s = importlib.util.spec_from_loader("buslib", _l)
+bus = importlib.util.module_from_spec(_s); _l.exec_module(bus)
+
+ROOT = bus.ROOT
+QUOTA_RE = re.compile(r"rate.?limit|quota|RESOURCE_EXHAUSTED|usage limit|limit reached|insufficient.?balance|"
+                      r"\b40[23]\b|balance exhausted|\b429\b|\"code\":\s*\"?(1113|1308|1310)|overloaded|credit", re.I)
+
+
+def load_providers():
+    return json.load(open(os.path.join(ROOT, "providers.json")))
+
+
+def read_env_file(path):
+    env = {}
+    p = os.path.join(ROOT, path)
+    if os.path.exists(p):
+        for line in open(p):
+            if "=" in line and not line.strip().startswith("#"):
+                k, v = line.strip().split("=", 1)
+                env[k] = v.strip().strip('"').strip("'")
+    return env
+
+
+def provider_flag(name):
+    p = os.path.join(ROOT, "usage", f"{name}.json")
+    try:
+        f = json.load(open(p))
+    except Exception:
+        return {}
+    # las marcas reactivas caducan a las 6 h para reintentar cuando se renueve la cuota
+    if f.get("epoch") and time.time() - f["epoch"] > 6 * 3600:
+        return {}
+    return f
+
+
+def set_provider_flag(name, status, detail=""):
+    d = bus._mk(os.path.join(ROOT, "usage"))
+    json.dump({"status": status, "detail": detail[:500], "ts": bus.now_iso(), "epoch": time.time()}, open(os.path.join(d, f"{name}.json"), "w"))
+
+
+class Worker:
+    def __init__(self, a):
+        self.a = a
+        self.name = a.name
+        self.prov_name = a.backend
+        self.prov = dict(load_providers()[a.backend])
+        if a.model:
+            self.prov["model"] = a.model
+        if a.profile:
+            self.prov["profile"] = a.profile
+        self.dir = bus._mk(os.path.join(bus.WORKERS, self.name))
+        self.sess_file = os.path.join(self.dir, "sessions.json")
+        self.sessions = json.load(open(self.sess_file)) if os.path.exists(self.sess_file) else {}
+        self.orch = os.environ.get("BUS_ORCH", "orchestrator")
+        self.protocol = open(os.path.join(ROOT, "prompts", "worker-protocol.md")).read()
+        self.last_thread = None
+        self.state("idle")
+
+    # ---------------------------------------------------------------- estado
+    def state(self, status, thread=None):
+        json.dump({"pid": os.getpid(), "name": self.name, "backend": self.prov_name,
+                   "model": self.prov.get("model"), "status": status, "thread": thread,
+                   "last_thread": self.last_thread, "cwd": self.a.cwd, "ts": bus.now_iso()},
+                  open(os.path.join(self.dir, "state.json"), "w"))
+
+    def log(self, *x):
+        print(time.strftime("%H:%M:%S"), *x, flush=True)
+
+    # ---------------------------------------------------------------- backends
+    def build(self, prompt, thread):
+        p, kind = self.prov, self.prov["kind"]
+        env = dict(os.environ, BUS_AGENT=self.name, BUS_THREAD=thread, BUS_ORCH=self.orch,
+                   PATH=os.path.join(ROOT, "bin") + os.pathsep + os.environ.get("PATH", ""))
+        sid = self.sessions.get(thread)
+        if kind in ("claude-compat", "claude-account"):
+            cmd = ["claude", "-p", prompt, "--output-format", "json", "--dangerously-skip-permissions"]
+            if p.get("model"):
+                cmd += ["--model", p["model"]]
+            if sid:
+                cmd += ["--resume", sid]
+            else:
+                sid = str(uuid.uuid4()); cmd += ["--session-id", sid]
+            env.pop("ANTHROPIC_API_KEY", None)
+            if kind == "claude-compat":
+                key = read_env_file(p["key_file"]).get(p["key_var"])
+                if not key:
+                    raise RuntimeError(f"falta {p['key_var']} en {p['key_file']}")
+                env.update(CLAUDE_CONFIG_DIR=os.path.join(ROOT, "profiles", self.prov_name),
+                           ANTHROPIC_BASE_URL=p["base_url"], ANTHROPIC_AUTH_TOKEN=key,
+                           ANTHROPIC_MODEL=p["model"], ANTHROPIC_DEFAULT_OPUS_MODEL=p["model"],
+                           ANTHROPIC_DEFAULT_SONNET_MODEL=p["model"],
+                           ANTHROPIC_DEFAULT_HAIKU_MODEL=p.get("small_model", p["model"]),
+                           CLAUDE_CODE_SUBAGENT_MODEL=p["model"],
+                           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
+                bus._mk(env["CLAUDE_CONFIG_DIR"])
+            else:
+                prof = os.path.expanduser(p.get("profile") or "~/.claude")
+                if prof != os.path.expanduser("~/.claude"):
+                    env["CLAUDE_CONFIG_DIR"] = prof
+            return cmd, env, sid
+        if kind == "agy":
+            cmd = ["agy", "-p", prompt, "--model", p["model"], "--output-format", "json",
+                   "--dangerously-skip-permissions"]
+            if sid:
+                cmd += ["--conversation", sid]
+            return cmd, env, sid
+        if kind == "opencode":
+            cmd = ["opencode", "run", "-m", p["model"], "--format", "json", "--auto"]
+            if sid:
+                cmd += ["--session", sid]
+            return cmd + [prompt], env, sid
+        if kind == "grok":
+            cmd = ["grok", "-p", prompt, "--output-format", "json", "--always-approve", "--cwd", self.a.cwd]
+            if p.get("model"):
+                cmd += ["-m", p["model"]]
+            if sid:
+                cmd += ["-r", sid]
+            else:
+                sid = str(uuid.uuid4()); cmd += ["-s", sid]
+            return cmd, env, sid
+        raise RuntimeError(f"kind desconocido: {kind}")
+
+    def parse(self, out, sid):
+        kind = self.prov["kind"]
+        if kind in ("claude-compat", "claude-account"):
+            for line in reversed(out.strip().splitlines()):
+                if line.startswith("{"):
+                    j = json.loads(line)
+                    return j.get("result") or "", j.get("session_id") or sid, bool(j.get("is_error"))
+            return out, sid, True
+        if kind == "agy":
+            j = json.loads(out[out.index("{"):])
+            return j.get("response") or "", j.get("conversation_id") or sid, j.get("status") != "SUCCESS"
+        if kind == "opencode":
+            texts, err = [], False
+            for line in out.splitlines():
+                try:
+                    j = json.loads(line)
+                except Exception:
+                    continue
+                sid = j.get("sessionID") or sid
+                if j.get("type") == "text":
+                    texts.append(j["part"].get("text", ""))
+                if j.get("type") == "error":
+                    err = True; texts.append(json.dumps(j.get("error")))
+            return "\n".join(texts), sid, err
+        if kind == "grok":  # formato json de grok: tolerante a variantes
+            lines = [l for l in out.splitlines() if l.lstrip().startswith("{")]
+            j = json.loads(lines[-1]) if lines else {"type": "error", "message": out[-1500:]}
+            if j.get("type") == "error":
+                return j.get("message", ""), sid, True
+            text = j.get("result") or j.get("response") or j.get("text") or j.get("content") or json.dumps(j)
+            return text, j.get("session_id") or j.get("sessionId") or sid, bool(j.get("is_error"))
+        return out, sid, False
+
+    def run(self, prompt, thread):
+        cmd, env, sid = self.build(prompt, thread)
+        self.log("RUN", self.prov_name, thread)
+        try:
+            r = subprocess.run(cmd, cwd=self.a.cwd, env=env, capture_output=True, text=True,
+                               timeout=self.a.max_run, stdin=subprocess.DEVNULL)
+            out, err = r.stdout, r.stderr
+        except subprocess.TimeoutExpired as e:
+            return None, sid, f"timeout tras {self.a.max_run}s", (e.stdout or b"")
+        try:
+            text, sid, is_err = self.parse(out, sid)
+        except Exception as e:
+            text, is_err = f"{out[-2000:]}\n{err[-2000:]}", True
+        if sid:
+            self.sessions[thread] = sid
+            json.dump(self.sessions, open(self.sess_file, "w"))
+        if is_err or r.returncode != 0:
+            return None, sid, (text or "") + "\n" + err[-1500:], out
+        return text, sid, None, out
+
+    # ---------------------------------------------------------------- mensajes
+    def prompt_for(self, msg, first):
+        head = ""
+        if first:
+            head = self.protocol.format(name=self.name, orch=self.orch, cwd=self.a.cwd) + "\n\n---\n"
+        if msg["type"] == "wrapup":
+            return head + ("AVISO DEL ORQUESTADOR (wrapup): la cuota de uso está por agotarse. Deja el trabajo en un "
+                           "punto estable AHORA: termina el paso en curso, no empieces nada nuevo, escribe HANDOFF.md en "
+                           "tu directorio con: qué está hecho, qué falta, próximos pasos exactos y archivos tocados. "
+                           "Luego da tu informe final.\n\n" + msg["body"])
+        kind = {"task": "TAREA", "answer": "RESPUESTA", "note": "MENSAJE"}.get(msg["type"], msg["type"].upper())
+        return head + f"{kind} de {msg['from']} (id {msg['id']}):\n{msg['body']}"
+
+    def handle(self, msg):
+        if msg["type"] == "wrapup" and msg["thread"] not in self.sessions:
+            if not self.last_thread:
+                self.log("wrapup sin trabajo activo; ignorado"); return
+            msg = dict(msg, thread=self.last_thread)  # cerrar el hilo real, no uno vacío
+        thread = msg["thread"]
+        self.last_thread = thread
+        flag = provider_flag(self.prov_name)
+        if flag.get("status") == "exhausted" and msg["type"] != "wrapup":
+            bus.send(msg["from"], f"ESTADO: bloqueado\nRESUMEN: el proveedor {self.prov_name} está sin cuota "
+                     f"({flag.get('detail','')}). Reasigna este hilo a otro proveedor.", self.name, "error", thread, msg["id"])
+            return
+        self.state("busy", thread)
+        first = thread not in self.sessions
+        text, sid, error, raw = self.run(self.prompt_for(msg, first), thread)
+        if error is None:
+            bus.send(msg["from"], text, self.name, "result", thread, msg["id"])
+            self.log("OK", thread)
+        else:
+            quota = bool(QUOTA_RE.search(error))
+            if quota:
+                set_provider_flag(self.prov_name, "exhausted", error)
+            hand = os.path.join(self.dir, f"HANDOFF-{thread}.md")
+            with open(hand, "w") as f:
+                f.write(f"# Handoff {thread}\nworker: {self.name} ({self.prov_name})\nsesion: {sid}\n"
+                        f"cwd: {self.a.cwd}\n\n## Último mensaje\n{msg['body']}\n\n## Error\n{error[-3000:]}\n\n"
+                        f"## Salida parcial\n{str(raw)[-4000:]}\n")
+            bus.send(msg["from"], f"ESTADO: {'bloqueado (cuota)' if quota else 'error'}\nRESUMEN: {error.strip()[:600]}\n"
+                     f"HANDOFF: {hand}\nNOTAS: los archivos ya escritos en {self.a.cwd} se conservan; "
+                     f"{'reasigna el hilo a otro proveedor' if quota else 'puedes reintentar con bus send al mismo hilo'}.",
+                     self.name, "error", thread, msg["id"])
+            self.log("ERR", thread, error[:200])
+        self.state("idle")
+
+    def loop(self):
+        last = time.time()
+        while True:
+            msgs = bus.recv(self.name, wait=2)
+            # prioridad: wrapup primero
+            msgs.sort(key=lambda m: 0 if m["type"] == "wrapup" else 1)
+            for m in msgs:
+                if m["type"] == "stop":
+                    self.log("STOP"); self.state("stopped"); return
+                self.handle(m)
+                last = time.time()
+            if self.a.idle_exit and time.time() - last > self.a.idle_exit:
+                self.log("idle-exit"); self.state("stopped"); return
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--name", required=True); ap.add_argument("--backend", required=True)
+    ap.add_argument("--model"); ap.add_argument("--profile"); ap.add_argument("--cwd", default=os.getcwd())
+    ap.add_argument("--idle-exit", type=int, default=1800); ap.add_argument("--max-run", type=int, default=1200)
+    a = ap.parse_args()
+    a.cwd = os.path.abspath(os.path.expanduser(a.cwd)); os.makedirs(a.cwd, exist_ok=True)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    Worker(a).loop()
+
+
+if __name__ == "__main__":
+    main()
