@@ -16,3 +16,6 @@
 | `wrapup` sin efecto | Si el worker está ocupado, lo procesa al terminar el turno actual (en su hilo activo). Si estaba libre y sin hilos, se ignora. |
 | Proveedor marcado `exhausted` por error | `rm ~/agent-bus/usage/<proveedor>.json`. |
 | Un mensaje se "perdió" | Todos quedan en `~/agent-bus/log.jsonl` (`bus log --thread <t>`) y los leídos en `mail/<agente>/archive/`. |
+| Un worker quedó `detenido` sin entregar | Revisa `workers/<w>/worker.log`. Desde esta versión, un evento raro del stream ya no tumba al worker, y la sesión se guarda al empezar cada turno: relánzalo con `bus spawn` y escríbele en el mismo hilo (`bus send --thread <t>`) para que retome con su contexto. |
+| El turno se cortó por `--max-run` | Los archivos se conservan. Pídele en el mismo hilo que cierre e informe, o sube `--max-run` para tareas grandes. |
+

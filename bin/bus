@@ -207,6 +207,11 @@ def cmd_status(a):
 
 
 def cmd_spawn(a):
+    provs = json.load(open(os.path.join(ROOT, "providers.json")))
+    if a.backend not in provs:
+        sys.exit(f"'{a.backend}' no existe en providers.json")
+    if provs[a.backend].get("enabled") is False and not a.force:
+        sys.exit(f"'{a.backend}' está deshabilitado en providers.json ({provs[a.backend].get('tier','')}). Usa --force solo si el usuario lo pidió.")
     wdir = _mk(os.path.join(WORKERS, a.name))
     st = os.path.join(wdir, "state.json")
     if os.path.exists(st) and _alive(json.load(open(st)).get("pid")):
@@ -300,6 +305,7 @@ def main():
     s.add_argument("--model"); s.add_argument("--cwd", default=".")
     s.add_argument("--profile", help="carpeta CLAUDE_CONFIG_DIR para claude-alt")
     s.add_argument("--idle-exit", type=int, default=1800); s.add_argument("--max-run", type=int, default=1200)
+    s.add_argument("--force", action="store_true", help="permitir un proveedor deshabilitado")
     s.set_defaults(f=cmd_spawn)
 
     s = sp.add_parser("stop"); s.add_argument("name"); s.set_defaults(f=cmd_stop)

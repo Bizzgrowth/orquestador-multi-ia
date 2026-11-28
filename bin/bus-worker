@@ -84,7 +84,7 @@ class Worker:
                    PATH=os.path.join(ROOT, "bin") + os.pathsep + os.environ.get("PATH", ""))
         sid = self.sessions.get(thread)
         if kind in ("claude-compat", "claude-account"):
-            cmd = ["claude", "-p", prompt, "--output-format", "json", "--dangerously-skip-permissions"]
+            cmd = ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions"]
             if p.get("model"):
                 cmd += ["--model", p["model"]]
             if sid:
@@ -110,7 +110,7 @@ class Worker:
                     env["CLAUDE_CONFIG_DIR"] = prof
             return cmd, env, sid
         if kind == "agy":
-            cmd = ["agy", "-p", prompt, "--model", p["model"], "--output-format", "json",
+            cmd = ["agy", "-p", prompt, "--model", p["model"], "--output-format", "stream-json",
                    "--dangerously-skip-permissions"]
             if sid:
                 cmd += ["--conversation", sid]
@@ -140,7 +140,16 @@ class Worker:
                     return j.get("result") or "", j.get("session_id") or sid, bool(j.get("is_error"))
             return out, sid, True
         if kind == "agy":
-            j = json.loads(out[out.index("{"):])
+            j = {}
+            for line in reversed(out.splitlines()):
+                try:
+                    k = json.loads(line)
+                except Exception:
+                    continue
+                if k.get("event") == "result":
+                    j = k["result"]; break
+                if "response" in k:
+                    j = k; break
             return j.get("response") or "", j.get("conversation_id") or sid, j.get("status") != "SUCCESS"
         if kind == "opencode":
             texts, err = [], False
@@ -164,15 +173,112 @@ class Worker:
             return text, j.get("session_id") or j.get("sessionId") or sid, bool(j.get("is_error"))
         return out, sid, False
 
+    # ------------------------------------------------------------- vista en vivo
+    def live(self, k, t):
+        """Un paso visible del agente: run|recibe|piensa|dice|herramienta|resultado|fin|error."""
+        if k in ("dice", "recibe", "fin", "error"):
+            t = str(t).strip()[:6000]          # conserva saltos de línea para el chat
+        else:
+            t = " ".join(str(t).split())[:600]
+        if not t:
+            return
+        path = os.path.join(self.dir, "live.jsonl")
+        try:
+            if os.path.exists(path) and os.path.getsize(path) > 2_000_000:
+                keep = open(path).readlines()[-500:]
+                open(path, "w").writelines(keep)
+            with open(path, "a") as f:
+                f.write(json.dumps({"ts": int(time.time() * 1000), "k": k, "t": t}, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    @staticmethod
+    def _short(x, n=160):
+        if isinstance(x, dict):
+            x = x.get("command") or x.get("CommandLine") or x.get("file_path") or x.get("pattern") \
+                or x.get("description") or json.dumps(x, ensure_ascii=False)
+        if isinstance(x, list):
+            x = " ".join(c.get("text", "") if isinstance(c, dict) else str(c) for c in x)
+        x = " ".join(str(x).split())
+        return x[:n] + ("…" if len(x) > n else "")
+
+    def stream_event(self, line):
+        try:
+            j = json.loads(line)
+        except Exception:
+            return
+        if not isinstance(j, dict):
+            return
+        kind = self.prov["kind"]
+        if kind in ("claude-compat", "claude-account"):
+            msg = j.get("message")
+            contenido = msg.get("content") if isinstance(msg, dict) else None
+            for c in contenido if isinstance(contenido, list) else []:
+                if not isinstance(c, dict):
+                    continue
+                if c.get("type") == "thinking":
+                    self.live("piensa", c.get("thinking", ""))
+                elif c.get("type") == "text" and j.get("type") == "assistant":
+                    self.live("dice", c.get("text", ""))
+                elif c.get("type") == "tool_use":
+                    self.live("herramienta", f"{c.get('name')}: {self._short(c.get('input'))}")
+                elif c.get("type") == "tool_result":
+                    self.live("resultado", self._short(c.get("content"), 200))
+        elif kind == "agy":
+            u = j.get("step_update") or {}
+            if u.get("step_type") == "tool" and u.get("state") == "ACTIVE":
+                ti = u.get("tool_info") or {}
+                self.live("herramienta", f"{u.get('tool_name')}: {self._short(ti.get('parameters'))}")
+            for key in ("thinking_delta", "thinking"):
+                if u.get(key):
+                    self._think = getattr(self, "_think", "") + u[key]
+            if u.get("text_delta"):
+                self._buf = getattr(self, "_buf", "") + u["text_delta"]
+            if u.get("state") == "DONE" and u.get("step_type") == "agent_response":
+                if getattr(self, "_think", ""):
+                    self.live("piensa", self._think); self._think = ""
+                if getattr(self, "_buf", ""):
+                    self.live("dice", self._buf); self._buf = ""
+        elif kind == "opencode":
+            part = j.get("part") or {}
+            if j.get("type") == "text":
+                self.live("dice", part.get("text", ""))
+            elif j.get("type") in ("reasoning", "thinking"):
+                self.live("piensa", part.get("text", ""))
+            elif j.get("type") in ("tool_use", "tool"):
+                st = part.get("state") or {}
+                self.live("herramienta", f"{part.get('tool')}: {self._short(st.get('input'))}")
+
     def run(self, prompt, thread):
         cmd, env, sid = self.build(prompt, thread)
+        if sid and self.sessions.get(thread) != sid:
+            # guardar la sesión ANTES de correr: si el turno se cae, el hilo puede reanudarse
+            self.sessions[thread] = sid
+            json.dump(self.sessions, open(self.sess_file, "w"))
         self.log("RUN", self.prov_name, thread)
-        try:
-            r = subprocess.run(cmd, cwd=self.a.cwd, env=env, capture_output=True, text=True,
-                               timeout=self.a.max_run, stdin=subprocess.DEVNULL)
-            out, err = r.stdout, r.stderr
-        except subprocess.TimeoutExpired as e:
-            return None, sid, f"timeout tras {self.a.max_run}s", (e.stdout or b"")
+        self.live("run", f"{self.prov_name} · {self.prov.get('model') or ''} · hilo {thread}")
+        import tempfile, threading
+        errf = tempfile.TemporaryFile(mode="w+")
+        proc = subprocess.Popen(cmd, cwd=self.a.cwd, env=env, stdout=subprocess.PIPE, stderr=errf,
+                                stdin=subprocess.DEVNULL, text=True, bufsize=1)
+        timed_out = []
+        def _kill():
+            timed_out.append(1); proc.kill()
+        timer = threading.Timer(self.a.max_run, _kill); timer.start()
+        lines = []
+        for line in proc.stdout:
+            lines.append(line)
+            try:
+                self.stream_event(line)      # la vista en vivo nunca debe tumbar al worker
+            except Exception as e:
+                self.log("stream_event ignorado:", repr(e)[:200])
+        proc.wait(); timer.cancel()
+        errf.seek(0); err = errf.read(); errf.close()
+        out = "".join(lines)
+        if timed_out:
+            return None, sid, f"timeout tras {self.a.max_run}s", out
+        class R: pass
+        r = R(); r.returncode = proc.returncode
         try:
             text, sid, is_err = self.parse(out, sid)
         except Exception as e:
@@ -210,10 +316,12 @@ class Worker:
                      f"({flag.get('detail','')}). Reasigna este hilo a otro proveedor.", self.name, "error", thread, msg["id"])
             return
         self.state("busy", thread)
+        self.live("recibe", json.dumps({"de": msg["from"], "tipo": msg["type"], "texto": msg["body"]}, ensure_ascii=False))
         first = thread not in self.sessions
         text, sid, error, raw = self.run(self.prompt_for(msg, first), thread)
         if error is None:
             bus.send(msg["from"], text, self.name, "result", thread, msg["id"])
+            self.live("fin", text)
             self.log("OK", thread)
         else:
             quota = bool(QUOTA_RE.search(error))
@@ -228,6 +336,7 @@ class Worker:
                      f"HANDOFF: {hand}\nNOTAS: los archivos ya escritos en {self.a.cwd} se conservan; "
                      f"{'reasigna el hilo a otro proveedor' if quota else 'puedes reintentar con bus send al mismo hilo'}.",
                      self.name, "error", thread, msg["id"])
+            self.live("error", error[:400])
             self.log("ERR", thread, error[:200])
         self.state("idle")
 
